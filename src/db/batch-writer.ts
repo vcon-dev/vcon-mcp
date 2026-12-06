@@ -127,7 +127,7 @@ async function _flush(key: TenantKey): Promise<void> {
   const tenantId = pending[0].tenantId;
 
   try {
-    await commitBatch(pending, tenantId);
+    await commitWithRetry(pending, tenantId);
     for (const p of pending) {
       p.resolve({ uuid: p.vcon.uuid, id: p.vcon.uuid });
     }
@@ -139,7 +139,8 @@ async function _flush(key: TenantKey): Promise<void> {
     logWithContext('error', 'batch-writer flush failed', {
       batch_size: pending.length,
       tenant_id: tenantId ?? '(null)',
-      error_message: err instanceof Error ? err.message : String(err),
+      error_code: (err as { code?: string })?.code ?? 'unknown',
+      error_message: errorMessage(err),
     });
     for (const p of pending) {
       p.reject(err);
@@ -148,6 +149,57 @@ async function _flush(key: TenantKey): Promise<void> {
     state.flushing = false;
     if (state.buffer.length > 0) {
       void _flush(key);
+    }
+  }
+}
+
+// Postgres errors that say "not now" rather than "no": statement timeout (57014),
+// deadlock (40P01), lock timeout (55P03), serialization failure (40001). Under I/O
+// pressure one 100-vCon commit can hit any of these and fail every caller at once.
+// Every write in commitBatch is an upsert keyed on the vCon, so a retry converges on
+// the same rows (the vcons row and any children that already landed are rewritten).
+const TRANSIENT_PG_CODES = new Set(['57014', '40P01', '55P03', '40001']);
+const COMMIT_RETRY_DELAYS_MS = [1000, 3000];
+// Retry only while the caller is still waiting: conserver's webhook timeout is 30 s.
+// Past this budget a retry would land after the client has already given up.
+export const COMMIT_RETRY_BUDGET_MS = parseInt(process.env.BATCH_COMMIT_RETRY_BUDGET_MS || '20000', 10);
+
+// PostgREST errors are plain objects, not Error instances; String() on them is "[object Object]".
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  const message = (err as { message?: unknown })?.message;
+  return typeof message === 'string' ? message : String(err);
+}
+
+function isTransient(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  return typeof code === 'string' && TRANSIENT_PG_CODES.has(code);
+}
+
+async function commitWithRetry(pending: Pending[], tenantId: string | null): Promise<void> {
+  const started = Date.now();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await commitBatch(pending, tenantId);
+      return;
+    } catch (err) {
+      const delay = COMMIT_RETRY_DELAYS_MS[attempt];
+      if (!isTransient(err) || delay === undefined
+          || Date.now() - started + delay > COMMIT_RETRY_BUDGET_MS) {
+        throw err;
+      }
+      recordCounter('db.batch.retries', 1, {
+        operation: 'batchSaveVCon',
+        error_type: (err as { code?: string }).code as string,
+      }, 'Batched vCon commit retries');
+      logWithContext('warn', 'batch-writer commit retrying after transient error', {
+        batch_size: pending.length,
+        tenant_id: tenantId ?? '(null)',
+        attempt: attempt + 1,
+        delay_ms: delay,
+        error_message: errorMessage(err),
+      });
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
   }
 }

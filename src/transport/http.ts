@@ -118,6 +118,14 @@ export async function startHttpServer(
     setupHttpMiddleware(req, res, transport);
   });
 
+  // Node closes an idle keep-alive socket after 5 s by default. Clients that pool
+  // connections (conserver's requests.Session keeps them indefinitely) then send the
+  // next request on a socket the server is closing and get ECONNRESET. Keep idle
+  // sockets much longer; headersTimeout must exceed keepAliveTimeout and stay under
+  // requestTimeout (300 s by default).
+  httpServer.keepAliveTimeout = parseInt(process.env.MCP_HTTP_KEEPALIVE_TIMEOUT_MS || '120000', 10);
+  httpServer.headersTimeout = httpServer.keepAliveTimeout + 5000;
+
   // Setup server event handlers
   httpServer.on('error', (error) => {
     logWithContext('error', 'HTTP server error', {
