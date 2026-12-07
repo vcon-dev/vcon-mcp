@@ -164,6 +164,72 @@ describe('batch-writer', () => {
     });
   });
 
+  describe('transient error retry', () => {
+    // A supabase mock whose attachments upsert fails with `codes` in turn, then succeeds.
+    function flakyAttachments(codes: string[]) {
+      const counts: Record<string, number> = {};
+      let failures = 0;
+      const supabase: any = {
+        from: vi.fn((table: string) => ({
+          upsert: vi.fn(() => {
+            counts[table] = (counts[table] || 0) + 1;
+            if (table === 'attachments' && failures < codes.length) {
+              const code = codes[failures++];
+              return Promise.resolve({ data: null, error: { code, message: `pg ${code}` } });
+            }
+            return Promise.resolve({ data: null, error: null });
+          }),
+        })),
+      };
+      return { supabase, counts };
+    }
+
+    it('retries a statement timeout and resolves every caller', async () => {
+      vi.useFakeTimers();
+      const { supabase, counts } = flakyAttachments(['57014', '40P01']);
+      const p1 = batchSaveVCon(makeVcon(), null, supabase, null);
+      const p2 = batchSaveVCon(makeVcon(), null, supabase, null);
+      await vi.advanceTimersByTimeAsync(BATCH_MAX_AGE_MS + 1);
+      await vi.advanceTimersByTimeAsync(1000 + 3000);
+      await expect(Promise.all([p1, p2])).resolves.toHaveLength(2);
+      // Whole batch re-run: the vcons upsert (idempotent) is repeated with the children.
+      expect(counts['vcons']).toBe(3);
+      expect(counts['attachments']).toBe(3);
+    });
+
+    it('does not retry a permanent error', async () => {
+      const { supabase, counts } = flakyAttachments(['23505']);
+      const p = batchSaveVCon(makeVcon(), null, supabase, null);
+      await _flushNowForTests(null);
+      await expect(p).rejects.toMatchObject({ code: '23505' });
+      expect(counts['attachments']).toBe(1);
+    });
+
+    it('gives up after the last retry delay', async () => {
+      vi.useFakeTimers();
+      const { supabase, counts } = flakyAttachments(['57014', '57014', '57014']);
+      const p = batchSaveVCon(makeVcon(), null, supabase, null);
+      const settled = p.catch(e => e);
+      await vi.advanceTimersByTimeAsync(BATCH_MAX_AGE_MS + 1);
+      await vi.advanceTimersByTimeAsync(1000 + 3000);
+      expect(await settled).toMatchObject({ code: '57014' });
+      expect(counts['attachments']).toBe(3);
+    });
+
+    it('does not retry once the budget is spent', async () => {
+      vi.useFakeTimers();
+      const { supabase } = flakyAttachments(['57014']);
+      const p = batchSaveVCon(makeVcon(), null, supabase, null);
+      const settled = p.catch(e => e);
+      // Simulate a commit that already ran for most of the budget before failing.
+      const realNow = Date.now;
+      let calls = 0;
+      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + (calls++ > 0 ? 19500 : 0));
+      await vi.advanceTimersByTimeAsync(BATCH_MAX_AGE_MS + 1);
+      expect(await settled).toMatchObject({ code: '57014' });
+    });
+  });
+
   describe('tenant scoping', () => {
     it('keeps separate buffers per tenant', async () => {
       const supabase = makeMockSupabase();
