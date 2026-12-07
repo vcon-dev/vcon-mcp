@@ -1,0 +1,26 @@
+# Hotfix image: the deployed image with only dist/ rebuilt from this branch.
+# Node, node_modules, the supabase CLI and the entrypoint stay byte-identical to the
+# base, so the only runtime change is the compiled code. package-lock.json must be
+# unchanged from the base commit (it is: 0843b3d).
+#
+#   docker build -f Dockerfile.hotfix \
+#     --build-arg BASE=vcon-mcp:local \
+#     --build-arg GIT_COMMIT=$(git rev-parse --short HEAD) \
+#     -t vcon-mcp:local-ka-<sha> .
+ARG BASE
+FROM node:20-alpine AS builder
+WORKDIR /app
+RUN apk add --no-cache python3 make g++
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY src/ ./src/
+RUN npm run build
+
+FROM ${BASE}
+ARG GIT_COMMIT=unknown
+USER root
+RUN rm -rf /app/dist
+COPY --from=builder --chown=vcon:nodejs /app/dist /app/dist
+ENV VCON_MCP_GIT_COMMIT=${GIT_COMMIT}
+USER vcon
