@@ -118,13 +118,7 @@ export async function startHttpServer(
     setupHttpMiddleware(req, res, transport);
   });
 
-  // Node closes an idle keep-alive socket after 5 s by default. Clients that pool
-  // connections (conserver's requests.Session keeps them indefinitely) then send the
-  // next request on a socket the server is closing and get ECONNRESET. Keep idle
-  // sockets much longer; headersTimeout must exceed keepAliveTimeout and stay under
-  // requestTimeout (300 s by default).
-  httpServer.keepAliveTimeout = parseInt(process.env.MCP_HTTP_KEEPALIVE_TIMEOUT_MS || '120000', 10);
-  httpServer.headersTimeout = httpServer.keepAliveTimeout + 5000;
+  applyKeepAliveTimeouts(httpServer);
 
   // Setup server event handlers
   httpServer.on('error', (error) => {
@@ -148,6 +142,33 @@ export async function startHttpServer(
 
     httpServer.on('error', reject);
   });
+}
+
+/** Default idle keep-alive window; Node's own default is 5 s. */
+export const DEFAULT_KEEPALIVE_TIMEOUT_MS = 65_000;
+
+/**
+ * Keep idle client connections open longer than Node's 5 s default.
+ *
+ * The conserver writes every vCon through a pooled keep-alive session
+ * (requests/urllib3) that never expires idle sockets itself. With a 5 s server
+ * timeout, a write that reuses a socket just as Node closes it fails with
+ * ConnectionResetError / RemoteDisconnected and is dead-lettered (CON-1487).
+ * headersTimeout must exceed keepAliveTimeout or Node can drop a reused socket
+ * before the next request's headers arrive.
+ */
+export function applyKeepAliveTimeouts(
+  server: http.Server,
+  keepAliveTimeoutMs: number = keepAliveTimeoutFromEnv()
+): void {
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  server.headersTimeout = keepAliveTimeoutMs + 1_000;
+}
+
+function keepAliveTimeoutFromEnv(): number {
+  const raw = process.env.MCP_HTTP_KEEPALIVE_TIMEOUT_MS;
+  const n = raw ? Number.parseInt(raw, 10) : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_KEEPALIVE_TIMEOUT_MS;
 }
 
 /**
